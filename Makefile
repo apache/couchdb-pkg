@@ -134,11 +134,13 @@ almalinux-9.5: centos-9
 almalinux-9.6: centos-9
 almalinux-9.7: centos-9
 almalinux-9.8: centos-9
+almalinux-9.9: centos-9
 
 # Almalinux 10 is a CentOS 10 alias
 almalinux-10: centos-10
 almalinux-10.1: centos-10
 almalinux-10.2: centos-10
+almalinux-10.3: centos-10
 
 # aarch64 RHEL-based
 aarch64-rhel: DIST=rhel
