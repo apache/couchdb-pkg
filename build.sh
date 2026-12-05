@@ -83,6 +83,12 @@ get-couch-tarball() {
   chmod 777 ${COUCHTARBALL}
 }
 
+bootstrap-builder() {
+  # Setup buildkit (buildx) stuff
+  echo " **** bootstrapping docker buildx builder **** "
+  docker buildx inspect --bootstrap
+}
+
 build-couch() {
   # $1 - platform, for example: ubuntu-noble
   # CONTAINERARCH - arch, for example (amd64)
@@ -237,12 +243,14 @@ case "$1" in
     # build CouchDB pkgs for <plat>
     shift
     get-couch-tarball $2
+    bootstrap-builder
     build-couch $*
     ;;
   couch-all)
     # build CouchDB pkgs for all platforms
     shift
     get-couch-tarball $1
+    bootstrap-builder
     build-all-couch
     ;;
   couch-upload)
