@@ -39,6 +39,7 @@ XPLAT_ARCHES="arm64"
 BINARY_API="https://apache.jfrog.io/artifactory"
 ERLANGVERSION=${ERLANGVERSION:-27.3.4.18}
 REPO_NAME="couch-dev"
+UPLOAD_JOBS=${UPLOAD_JOBS:-4}
 
 split-os-ver() {
   OLDIFS=$IFS
@@ -133,21 +134,60 @@ build-all-couch() {
   done
 }
 
-
-binary-upload() {
-  local URL_PATH="${BINARY_API}/${REPO}/${RELPATH}${SUFFIX}"
-  echo "http PUT ${URL_PATH} upload-file:${PKG}"
-  local ret="$(curl --request PUT --upload-file ${PKG} --user ${BINARY_CREDS} ${URL_PATH})"
-  if [[ ${ret} =~ '"created" :' ]]; then
-    echo "Uploaded successfully."
+# checksum for jfrog upload thinger. my uploads are slow so we use a
+# local checksum and don't send the package if it didn't change
+file-sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
   else
-    echo "Failed to upload ${PKG} to ${URL_PATH}, ${ret}"
-    exit 1
+    shasum -a 256 "$1" | cut -d' ' -f1
   fi
 }
 
+binary-upload() {
+  # $1 - package file, $2 - dest url
+  #
+  # First we try a checksum check then do a real upload
+  local pkg=$1
+  shift
+  local sha256 url code ret body stats
+  sha256=$(file-sha256 "${pkg}")
+  for url in "$@"; do
+    code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+      --request PUT --user "${BINARY_CREDS}" \
+      --header "X-Checksum-Deploy: true" \
+      --header "X-Checksum-Sha256: ${sha256}" \
+      "${url}") || true
+    if [[ ${code} == 201 ]]; then
+      echo "Checked by checksum. Already there, so all good: ${url}"
+      continue
+    fi
+    ret=$(curl --silent --show-error \
+      --write-out '\n%{http_code} %{size_upload} %{time_total}' \
+      --request PUT --upload-file "${pkg}" --user "${BINARY_CREDS}" \
+      "${url}" 2>&1) || true
+    stats=${ret##*$'\n'}
+    body=${ret%$'\n'*}
+    if [[ ${stats%% *} == 201 ]]; then
+      echo "Uploaded ${url} $(echo "${stats}" | awk \
+        '{printf "(%.1f MB in %ds, %.2f MB/s)", $2/1048576, $3, $2/1048576/$3}')"
+    else
+      echo "Failed upload ${pkg} to ${url}, body:${body} stats:${stats}"
+      return 1
+    fi
+  done
+}
+
+upload-job() {
+  # Run a poor man's parallel uploaded (UPLOAD_JOBS at a time)
+  while [ "$(jobs -rp | wc -l)" -ge "${UPLOAD_JOBS}" ]; do
+    sleep 0.2
+  done
+  ( binary-upload "$@" || touch "${UPLOAD_FAILED}" ) &
+}
+
 upload-couch() {
-  # invoke with $1 as plat, expect to find the binaries under pkgs/couch/$plat/*
+  # invoke with one or more  plats as args, binaries should be in pkgs/couch/$plat/*
   if [ -z ${BINARY_CREDS+x} ]; then
     echo "Please set your upload credentials before using this command:"
     echo "  export BINARY_CREDS=<user@domain:KEYGOESHERE>"
@@ -157,51 +197,54 @@ upload-couch() {
     echo "REPO_NAME variable must be set. Use couchdb or couchdb-dev."
     exit 1
   fi
-  echo " **** uploading $1 to ${REPO_NAME} **** "
-  for PKG in $(ls pkgs/couch/$1/*.deb 2>/dev/null); do
-    # Example filename: couchdb_2.3.0~jessie_amd64.deb
-    fname=${PKG##*/}
-    REPO="${REPO_NAME}-deb"
-    RELPATH="pool/C/CouchDB/${fname}"
-    DIST=$(echo $fname | cut -d~ -f 2 | cut -d_ -f 1)
-    PKGARCH=$(echo $fname | cut -d_ -f 3 | cut -d. -f 1)
-    PKGVERSION=$(echo $fname | cut -d_ -f 2 | cut -d~ -f 1)
-    SUFFIX=";deb.distribution=${DIST}"
-    SUFFIX+=";deb.component=main"
-    SUFFIX+=";deb.architecture=${PKGARCH}"
-    binary-upload
+  local tmpdir=$(mktemp -d)
+  UPLOAD_FAILED="${tmpdir}/failed"
+  local plat
+  for plat in "$@"; do
+    echo " **** uploading ${plat} to ${REPO_NAME} **** "
+    for PKG in $(ls pkgs/couch/${plat}/*.deb 2>/dev/null); do
+      # Example filename: couchdb_2.3.0~jessie_amd64.deb
+      fname=${PKG##*/}
+      REPO="${REPO_NAME}-deb"
+      RELPATH="pool/C/CouchDB/${fname}"
+      DIST=$(echo $fname | cut -d~ -f 2 | cut -d_ -f 1)
+      PKGARCH=$(echo $fname | cut -d_ -f 3 | cut -d. -f 1)
+      PKGVERSION=$(echo $fname | cut -d_ -f 2 | cut -d~ -f 1)
+      SUFFIX=";deb.distribution=${DIST}"
+      SUFFIX+=";deb.component=main"
+      SUFFIX+=";deb.architecture=${PKGARCH}"
+      [ -e "${UPLOAD_FAILED}" ] && break 2
+      upload-job ${PKG} "${BINARY_API}/${REPO}/${RELPATH}${SUFFIX}"
+    done
+    for PKG in $(ls pkgs/couch/${plat}/*.rpm 2>/dev/null); do
+      # Example filename: couchdb-2.3.0-1.el7.x86_64.rpm.asc
+      #                   couchdb-3.3.1.1.1-1.el7.x86_64.rpm
+      fname=${PKG##*/}
+      REPO="${REPO_NAME}-rpm"
+      DIST=$(echo $fname | cut -d- -f 3 | cut -d. -f 2)
+      PKGARCH=$(echo $fname | cut -d- -f 3 | cut -d. -f 3)
+      PKGVERSION=$(echo $fname | cut -d- -f 2)
+      local urls="${BINARY_API}/${REPO}/${DIST}/${PKGARCH}/${fname}"
+      case ${DIST} in
+        el8|el9|el10)
+          # Don't know if ${DIST}Server is still a thing but we had an
+          # issue with it once so we're carrying it long see
+          # https://github.com/apache/couchdb-pkg/issues/103 The
+          # second destination is deployed by checksum
+          urls+=" ${BINARY_API}/${REPO}/${DIST}Server/${PKGARCH}/${fname}"
+          ;;
+      esac
+      [ -e "${UPLOAD_FAILED}" ] && break 2
+      upload-job ${PKG} ${urls}
+    done
   done
-  for PKG in $(ls pkgs/couch/$1/*.rpm 2>/dev/null); do
-    # Example filename: couchdb-2.3.0-1.el7.x86_64.rpm.asc
-    #                   couchdb-3.3.1.1.1-1.el7.x86_64.rpm
-    fname=${PKG##*/}
-    REPO="${REPO_NAME}-rpm"
-    DIST=$(echo $fname | cut -d- -f 3 | cut -d. -f 2)
-    PKGARCH=$(echo $fname | cut -d- -f 3 | cut -d. -f 3)
-    PKGVERSION=$(echo $fname | cut -d- -f 2)
-    RELPATH="${DIST}/${PKGARCH}/${fname}"
-    SUFFIX=""
-    binary-upload
-    if [ ${DIST} == "el8" ]; then
-        # see https://github.com/apache/couchdb-pkg/issues/103
-        DIST="el8Server"
-        RELPATH="${DIST}/${PKGARCH}/${fname}"
-        SUFFIX=""
-        binary-upload
-    elif [ ${DIST} == "el9" ]; then
-        # see https://github.com/apache/couchdb-pkg/issues/103
-        DIST="el9Server"
-        RELPATH="${DIST}/${PKGARCH}/${fname}"
-        SUFFIX=""
-        binary-upload
-    elif [ ${DIST} == "el10" ]; then
-        # see https://github.com/apache/couchdb-pkg/issues/103
-        DIST="el10Server"
-        RELPATH="${DIST}/${PKGARCH}/${fname}"
-        SUFFIX=""
-        binary-upload
-    fi
-  done
+  wait
+  if [ -e "${UPLOAD_FAILED}" ]; then
+    rm -rf "${tmpdir}"
+    echo "Oops, some uploads failed"
+    exit 1
+  fi
+  rm -rf "${tmpdir}"
   local reindex_url="${BINARY_API}/api/deb/reindex/${REPO_NAME}-deb"
   echo "Recalculating Debian repo metadata: POST to ${reindex_url}"
   local ret="$(curl --request POST --user ${BINARY_CREDS} ${reindex_url})"
@@ -226,6 +269,7 @@ Recognized commands:
     - a URL to http(s)://domain.com/to/couchdb.tar.gz
 
   Commands marked with * require BINARY_CREDS env var.
+  Set UPLOAD_JOBS to  number of parallel uploads (default 4).
 
   Set CONTAINERARCH=arm64 to build a single platform for another arch (arm64).
   couch-all builds every architecture in XPLAT_ARCHES.
@@ -265,17 +309,13 @@ case "$1" in
     ;;
   couch-upload-all)
     shift
-    for dir in $(ls pkgs/couch); do
-      REPO_NAME="couchdb"
-      upload-couch $dir
-    done
+    REPO_NAME="couchdb"
+    upload-couch $(ls pkgs/couch)
     ;;
   couch-dev-upload-all)
     shift
-    for dir in $(ls pkgs/couch); do
-      REPO_NAME="couch-dev"
-      upload-couch $dir
-    done
+    REPO_NAME="couch-dev"
+    upload-couch $(ls pkgs/couch)
     ;;
   *)
     if [[ $1 ]]; then
