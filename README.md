@@ -101,7 +101,8 @@ Then, `buildx` will pick the node based on `--platform`. Use
 You can either build packages from a local CouchDB dist tarball (the output
 of `make dist`), or from a URL of a published CouchDB dist tarball (such
 as the ones on https://couchdb.apache.org/). The package's version number
-will be derived from the filename of the CouchDB dist tarball.
+is derived from the name of the top-level `apache-couchdb-VERSION` folder
+inside the CouchDB dist tarball.
 
 Run:
 
@@ -119,6 +120,58 @@ If you have Apache credentials (set your `BINARY_CREDS` environment variable app
 
     ./build.sh couch-upload-all
 
+### Rebuilding packages for a released version
+
+To rebuild package for an already released version to pick up a new
+Erlang version or fix some packaging only issue we have to bump 4th
+version part of the folder inside the release tar.gz.
+
+Repack the tarball for 3.5.4 with 3.5.4.N. With `.N` rpms and debs get
+the same version (`couchdb-3.5.4.1-1.el9.x86_64.rpm`,
+`couchdb_3.5.4.1~bookworm_amd64.deb`), which sorts above `3.5.4` and
+below `3.5.5` in both formats. With `-N` the deb version would be
+`3.5.4-1~bookworm`, different from the rpm one.
+
+1. Ensure `couchdbci` image are on dockerhub for all supported arches.
+   Update the `ERLANGVERSION` default in `build.sh` or pass it as an env var.
+
+1. Repack the release tarball:
+
+   ```shell
+   tar xzf apache-couchdb-3.5.4.tar.gz
+   mv apache-couchdb-3.5.4 apache-couchdb-3.5.4.1
+   tar czf apache-couchdb-3.5.4.1.tar.gz apache-couchdb-3.5.4.1
+   ```
+1. `couch-all` clean everything in `pkgs/couch`. Can back that up if
+   you want.
+
+1. Build everything:
+
+   ```shell
+   ./build.sh couch-all apache-couchdb-3.5.4.1.tar.gz
+   ```
+
+1. Check the package version and the bundled Erlang runtime. The
+   `erts` version of an Erlang release is in `erts/vsn.mk` of its OTP
+   tag:
+
+   ```shell
+   dpkg-deb -f pkgs/couch/debian-bookworm/couchdb_3.5.4.1~bookworm_amd64.deb Version
+   dpkg-deb -c pkgs/couch/debian-bookworm/couchdb_3.5.4.1~bookworm_amd64.deb | grep -o 'erts-[0-9.]*' | sort -u
+   rpm -qp pkgs/couch/centos-9/couchdb-3.5.4.1-1.el9.x86_64.rpm
+   rpm -qpl pkgs/couch/centos-9/couchdb-3.5.4.1-1.el9.x86_64.rpm | grep -o 'erts-[0-9.]*' | sort -u
+   ```
+
+1. Sign the rpms and upload the packages as described above.
+
+    ```
+    rpmsign -v --addsign  pkgs/couch/centos-*/couchdb*.rpm
+    pkgs/couch/centos-10/couchdb-3.5.4.1-1.el10.aarch64.rpm
+    pkgs/couch/centos-10/couchdb-3.5.4.1-1.el10.x86_64.rpm
+    pkgs/couch/centos-8/couchdb-3.5.4.1-1.el8.x86_64.rpm
+    pkgs/couch/centos-9/couchdb-3.5.4.1-1.el9.aarch64.rpm
+    pkgs/couch/centos-9/couchdb-3.5.4.1-1.el9.x86_64.rpm
+    ```
 -----
 
 ## Upload Dev Packages
@@ -217,4 +270,3 @@ with issue reporting or contributing to the upkeep of this project.
 [1]: http://mail-archives.apache.org/mod_mbox/couchdb-user/
 [2]: http://mail-archives.apache.org/mod_mbox/couchdb-dev/
 [3]: https://github.com/apache/couchdb/blob/main/CONTRIBUTING.md
-

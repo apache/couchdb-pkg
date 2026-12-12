@@ -37,7 +37,7 @@ CENTOSES="centos-8 centos-9 centos-10"
 XPLAT_BASES="debian-bookworm debian-trixie ubuntu-jammy ubuntu-noble ubuntu-resolute centos-8 centos-9 centos-10"
 XPLAT_ARCHES="arm64"
 BINARY_API="https://apache.jfrog.io/artifactory"
-ERLANGVERSION=${ERLANGVERSION:-27.3.4.18}
+ERLANGVERSION=${ERLANGVERSION:-27.3.4.21}
 REPO_NAME="couch-dev"
 UPLOAD_JOBS=${UPLOAD_JOBS:-4}
 
